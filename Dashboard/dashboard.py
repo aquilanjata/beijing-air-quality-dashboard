@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
+from pathlib import Path
 
 # ==========================================
 # KONFIGURASI HALAMAN
@@ -20,8 +21,9 @@ sns.set_theme(style="whitegrid")
 # ==========================================
 @st.cache_data
 def load_data():
-    # Sesuaikan path jika main_data.csv berada di subfolder berbeda
-    df = pd.read_csv("main_data.csv")
+    base_dir = Path(__file__).resolve().parent
+    data_path = base_dir / "main_data.csv"
+    df = pd.read_csv(data_path)
     df['datetime'] = pd.to_datetime(df['datetime'])
     
     # Definisi Musim sesuai Pertanyaan 1
