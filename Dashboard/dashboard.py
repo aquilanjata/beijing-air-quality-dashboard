@@ -25,14 +25,14 @@ def load_data():
     data_path = base_dir / "main_data.csv"
     df = pd.read_csv(data_path)
     df['datetime'] = pd.to_datetime(df['datetime'])
-    
+
     # Definisi Musim sesuai Pertanyaan 1
     df['season'] = np.where(
         df['month'].isin([12, 1, 2]),
         'Musim Dingin (Des–Feb)',
         'Non-Musim Dingin (Mar–Nov)'
     )
-    
+
     # Tahun Observasi (1 Mar - 28 Feb agar tepat 4 tahun penuh)
     df['obs_year'] = np.where(df['month'] >= 3, df['year'], df['year'] - 1)
     year_map = {
@@ -42,27 +42,31 @@ def load_data():
         2016: '2016/2017'
     }
     df['period_year'] = df['obs_year'].map(year_map)
-    
+
     # Indikator Lonjakan PM2.5 > 75 ug/m3
     df['pm25_spike'] = (df['PM2.5'] > 75).astype(int)
-    
+
     return df
 
 @st.cache_data
-def compute_weather_adjusted_yoy(df):
+def compute_weather_adjusted_yoy(df_input):
     """
     Menghitung persentase perubahan rata-rata tahun ke tahun (YoY %)
     setelah mengontrol variabel meteorologi (TEMP, PRES, DEWP, RAIN, WSPM)
-    menggunakan Ordinary Least Squares (OLS) Weather Normalization.
+    menggunakan Ordinary Least Squares (OLS) Weather Normalization
+    berdasarkan data yang sudah difilter (stasiun, musim, dan rentang tanggal).
     """
     pollutants = ['PM2.5', 'PM10', 'SO2', 'NO2', 'CO', 'O3']
     meteo_cols = ['TEMP', 'PRES', 'DEWP', 'RAIN', 'WSPM']
     results = []
 
-    for station, g in df.groupby('station'):
+    for station, g in df_input.groupby('station'):
         g = g.sort_values('datetime').copy()
+        # Lewati jika data kurang dari 2 tahun observasi atau terlalu sedikit untuk regresi
+        if g['obs_year'].nunique() < 2 or len(g) < len(meteo_cols) + 2:
+            continue
+
         X_meteo = g[meteo_cols].values
-        # Standarisasi variabel cuaca untuk stabilitas numerik
         X_mean = X_meteo.mean(axis=0)
         X_std = X_meteo.std(axis=0)
         X_std[X_std == 0] = 1
@@ -72,17 +76,13 @@ def compute_weather_adjusted_yoy(df):
         row = {'station': station}
         for pol in pollutants:
             y = g[pol].values
-            # OLS fit: y ~ meteo
             beta, _, _, _ = np.linalg.lstsq(X_design, y, rcond=None)
             y_pred_meteo = X_design @ beta
-            # Nilai terkontrol cuaca = residual + rata-rata keseluruhan stasiun
             g[f'{pol}_adj'] = (y - y_pred_meteo) + y.mean()
-            
-            # Rata-rata per tahun observasi
+
             yearly_mean = g.groupby('obs_year')[f'{pol}_adj'].mean().sort_index()
-            # Rata-rata persentase perubahan tahun ke tahun (YoY %)
             yoy_pct = yearly_mean.pct_change().dropna().mean() * 100
-            row[pol] = round(yoy_pct, 2)
+            row[pol] = round(yoy_pct, 2) if pd.notna(yoy_pct) else np.nan
         results.append(row)
 
     return pd.DataFrame(results)
@@ -181,7 +181,6 @@ with tab1:
         "jam lonjakan $\\text{PM}_{2.5} > 75\\ \\mu\\text{g/m}^3$ pada 12 stasiun antara musim dingin dan non-musim dingin?"
     )
 
-    # 1. Frekuensi & Persentase Lonjakan per Stasiun & Musim
     spike_summary = (
         filtered_df.groupby(['station', 'season'])['pm25_spike']
         .agg(frekuensi_jam='sum', persentase_jam=lambda x: x.mean() * 100)
@@ -209,10 +208,8 @@ with tab1:
     st.pyplot(fig1)
 
     st.markdown("### 🔗 Korelasi Faktor Meteorologi & Polutan terhadap Lonjakan PM2.5")
-    
-    # Pilih stasiun spesifik untuk melihat detail korelasi atau semua
     num_features = ['CO', 'NO2', 'SO2', 'O3', 'TEMP', 'PRES', 'DEWP', 'RAIN', 'WSPM']
-    
+
     corr_rows = []
     for st_name in sorted(filtered_df['station'].unique()):
         for s_name in sorted(filtered_df['season'].unique()):
@@ -222,7 +219,7 @@ with tab1:
                 corrs['station'] = st_name
                 corrs['season'] = s_name
                 corr_rows.append(corrs)
-    
+
     if corr_rows:
         corr_df = pd.DataFrame(corr_rows)
         season_view = st.selectbox(
@@ -230,7 +227,7 @@ with tab1:
             options=sorted(corr_df['season'].unique())
         )
         heatmap_data = corr_df[corr_df['season'] == season_view].set_index('station')[num_features]
-        
+
         fig2, ax2 = plt.subplots(figsize=(12, 6))
         sns.heatmap(
             heatmap_data, annot=True, fmt=".2f", cmap="RdBu_r", center=0,
@@ -241,7 +238,6 @@ with tab1:
         ax2.set_ylabel("Stasiun")
         st.pyplot(fig2)
 
-    # 3. Pengaruh Arah Angin (wd) terhadap Persentase Lonjakan PM2.5
     st.markdown("### 🧭 Persentase Jam Lonjakan PM2.5 Berdasarkan Arah Angin (`wd`)")
     wd_summary = (
         filtered_df.groupby(['wd', 'season'])['pm25_spike']
@@ -277,44 +273,55 @@ with tab2:
         "(`TEMP`, `PRES`, `DEWP`, `RAIN`, `WSPM`)?"
     )
 
-    yoy_all = compute_weather_adjusted_yoy(df)
-    yoy_filtered = yoy_all[yoy_all['station'].isin(selected_stations)].copy()
-
+    # Menggunakan filtered_df agar filter Stasiun, Musim, & Rentang Tanggal ikut diterapkan
+    yoy_filtered = compute_weather_adjusted_yoy(filtered_df)
     pollutants = ['PM2.5', 'PM10', 'SO2', 'NO2', 'CO', 'O3']
 
-    # Heatmap YoY % seluruh stasiun & polutan
-    fig4, ax4 = plt.subplots(figsize=(11, 6))
-    sns.heatmap(
-        yoy_filtered.set_index('station')[pollutants],
-        annot=True, fmt=".2f", cmap="RdYlGn_r", center=0, linewidths=0.5, ax=ax4
-    )
-    ax4.set_title("Rata-rata Perubahan Tahunan (YoY %) Setelah Kontrol Cuaca (2013/2014–2016/2017)", fontsize=13, fontweight='bold')
-    ax4.set_xlabel("Polutan / Partikulat")
-    ax4.set_ylabel("Stasiun")
-    st.pyplot(fig4)
+    if yoy_filtered.empty:
+        st.warning(
+            "Perhitungan perubahan tahun ke tahun (YoY %) membutuhkan data minimal dari **2 tahun observasi berbeda** "
+            "untuk filter yang dipilih. Silakan perluas **Rentang Tanggal** di sidebar."
+        )
+    else:
+        st.caption(
+            f"Menampilkan hasil untuk **{len(yoy_filtered)} stasiun** | "
+            f"Musim: **{', '.join(selected_seasons)}** | "
+            f"Rentang: **{start_date.strftime('%d %b %Y')} – {end_date.strftime('%d %b %Y')}**"
+        )
 
-    # Ranking stasiun untuk polutan pilihan
-    selected_pol = st.selectbox("Pilih Polutan untuk Melihat Peringkat Tren Penurunan:", pollutants)
-    ranked = yoy_filtered.sort_values(by=selected_pol, ascending=False)
+        # Heatmap YoY % seluruh stasiun & polutan
+        fig4, ax4 = plt.subplots(figsize=(11, 6))
+        sns.heatmap(
+            yoy_filtered.set_index('station')[pollutants],
+            annot=True, fmt=".2f", cmap="RdYlGn_r", center=0, linewidths=0.5, ax=ax4
+        )
+        ax4.set_title("Rata-rata Perubahan Tahunan (YoY %) Setelah Kontrol Cuaca", fontsize=13, fontweight='bold')
+        ax4.set_xlabel("Polutan / Partikulat")
+        ax4.set_ylabel("Stasiun")
+        st.pyplot(fig4)
 
-    fig5, ax5 = plt.subplots(figsize=(10, 4.5))
-    colors = ['#d9534f' if val >= 0 else '#5cb85c' for val in ranked[selected_pol]]
-    ax5.barh(ranked['station'], ranked[selected_pol], color=colors)
-    ax5.axvline(0, color='black', linewidth=0.8)
-    ax5.set_title(f"Peringkat Perubahan YoY % {selected_pol} (Terkontrol Cuaca) per Stasiun", fontsize=12, fontweight='bold')
-    ax5.set_xlabel("Rata-rata Perubahan YoY (%) — Negatif = Membaik / Menurun")
-    ax5.set_ylabel("Stasiun")
-    for idx, val in enumerate(ranked[selected_pol]):
-        ax5.text(val + (0.2 if val >= 0 else -0.2), idx, f"{val:.2f}%", va='center',
-                 ha='left' if val >= 0 else 'right', fontsize=9)
-    st.pyplot(fig5)
+        # Ranking stasiun untuk polutan pilihan
+        selected_pol = st.selectbox("Pilih Polutan untuk Melihat Peringkat Tren Penurunan:", pollutants)
+        ranked = yoy_filtered.dropna(subset=[selected_pol]).sort_values(by=selected_pol, ascending=False)
 
-    with st.expander("📋 Lihat Tabel Data Persentase Perubahan YoY (%)"):
-        st.dataframe(yoy_filtered.set_index('station'), use_container_width=True)
+        fig5, ax5 = plt.subplots(figsize=(10, 4.5))
+        colors = ['#d9534f' if val >= 0 else '#5cb85c' for val in ranked[selected_pol]]
+        ax5.barh(ranked['station'], ranked[selected_pol], color=colors)
+        ax5.axvline(0, color='black', linewidth=0.8)
+        ax5.set_title(f"Peringkat Perubahan YoY % {selected_pol} (Terkontrol Cuaca) per Stasiun", fontsize=12, fontweight='bold')
+        ax5.set_xlabel("Rata-rata Perubahan YoY (%) — Negatif = Membaik / Menurun")
+        ax5.set_ylabel("Stasiun")
+        for idx, val in enumerate(ranked[selected_pol]):
+            ax5.text(val + (0.2 if val >= 0 else -0.2), idx, f"{val:.2f}%", va='center',
+                     ha='left' if val >= 0 else 'right', fontsize=9)
+        st.pyplot(fig5)
 
-    st.info(
-        "**Rekomendasi Aksi (Pertanyaan 2):** Stasiun dengan nilai YoY % paling tinggi (atau paling kecil penurunannya / "
-        "berwarna merah) merupakan prioritas utama untuk **pengetatan pengawasan regulasi pengurangan emisi lokal**."
-    )
+        with st.expander("📋 Lihat Tabel Data Persentase Perubahan YoY (%)"):
+            st.dataframe(yoy_filtered.set_index('station'), use_container_width=True)
+
+        st.info(
+            "**Rekomendasi Aksi (Pertanyaan 2):** Stasiun dengan nilai YoY % paling tinggi (atau paling kecil penurunannya / "
+            "berwarna merah) merupakan prioritas utama untuk **pengetatan pengawasan regulasi pengurangan emisi lokal**."
+        )
 
 st.caption("Dashboard dibuat oleh Aquila Putra Njatakoesoema (ID Dicoding: quillywilly) | Dataset: Beijing Multi-Site Air-Quality (2013–2017)")
